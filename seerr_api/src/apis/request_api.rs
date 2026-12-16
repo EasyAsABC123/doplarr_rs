@@ -202,20 +202,15 @@ pub async fn request_get(
     }
 }
 
-/// Creates a new request with the provided media ID and type. The `REQUEST` permission is required.  If the user has the `ADMIN` or `AUTO_APPROVE` permissions, their request will be auomatically approved.
-///
-/// NOTE: `x_api_user` is a manual addition to this generated file. Seerr determines the
-/// authenticated caller — and therefore auto-approval — from `req.user`, which is resolved from
-/// the `X-API-User` header rather than the body's `userId` field. Without this header, Seerr
-/// defaults to the admin user and all requests are auto-approved regardless of the linked user's
-/// permissions.
-pub async fn request_post(
+fn build_request_post(
     configuration: &configuration::Configuration,
-    request_post_request: models::RequestPostRequest,
-    x_api_user: Option<i32>,
-) -> Result<models::MediaRequest, Error<RequestPostError>> {
-    // add a prefix to parameters to efficiently prevent name collisions
-    let p_body_request_post_request = request_post_request;
+    mut body: models::RequestPostRequest,
+    requester_id: Option<i32>,
+) -> Result<reqwest::Request, reqwest::Error> {
+    // SeerrNG rejects X-API-User with API keys. Attribute the request in JSON.
+    if let Some(id) = requester_id {
+        body.user_id = Some(Some(id));
+    }
 
     let uri_str = format!("{}/request", configuration.base_path);
     let mut req_builder = configuration
@@ -233,18 +228,23 @@ pub async fn request_post(
         };
         req_builder = req_builder.header("X-Api-Key", value);
     };
-    if let Some(user_id) = x_api_user {
-        req_builder = req_builder.header("X-API-User", user_id.to_string());
-    }
     // HAND-PATCHED: SeerrNG can synchronously retry Bookshelf metadata lookups
     // for roughly 45 seconds before accepting the request into its durable
     // dispatch queue. Override the shared client's 30-second deadline for this
     // mutation only; fast search and status calls retain the shorter timeout.
-    req_builder = req_builder
+    req_builder
         .timeout(std::time::Duration::from_secs(90))
-        .json(&p_body_request_post_request);
+        .json(&body)
+        .build()
+}
 
-    let req = req_builder.build()?;
+/// Create a request on behalf of the resolved Seerr user.
+pub async fn request_post(
+    configuration: &configuration::Configuration,
+    request_post_request: models::RequestPostRequest,
+    requester_id: Option<i32>,
+) -> Result<models::MediaRequest, Error<RequestPostError>> {
+    let req = build_request_post(configuration, request_post_request, requester_id)?;
     let resp = configuration.client.execute(req).await?;
 
     let status = resp.status();
@@ -551,5 +551,30 @@ pub async fn request_request_id_status_post(
             content,
             entity,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::_request_post_request::MediaType;
+
+    #[test]
+    fn api_key_request_attributes_user_in_json_only() {
+        let config = configuration::Configuration {
+            api_key: Some(configuration::ApiKey {
+                prefix: None,
+                key: "test-key".into(),
+            }),
+            ..Default::default()
+        };
+        let body = models::RequestPostRequest::new(MediaType::Movie, 123);
+        let req = build_request_post(&config, body, Some(42)).unwrap();
+        assert_eq!(req.headers()["X-Api-Key"], "test-key");
+        assert!(!req.headers().contains_key("X-API-User"));
+        let json: serde_json::Value =
+            serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+        assert_eq!(json["userId"], 42);
+        assert_eq!(json["mediaId"], 123);
     }
 }
