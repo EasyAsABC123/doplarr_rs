@@ -17,7 +17,9 @@ use tokio::{
 use tracing::{debug, error, info, trace, warn};
 use tracing_subscriber::EnvFilter;
 use twilight_cache_inmemory::{DefaultInMemoryCache, ResourceType};
-use twilight_gateway::{Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt as _};
+use twilight_gateway::{
+    Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt as _,
+};
 use twilight_http::Client as HttpClient;
 use twilight_model::application::interaction::{
     InteractionData, application_command::CommandOptionValue,
@@ -181,6 +183,8 @@ async fn main() -> anyhow::Result<()> {
     while let Some(item) = shard
         .next_event(
             EventTypeFlags::READY
+                | EventTypeFlags::RESUMED
+                | EventTypeFlags::GATEWAY_HEARTBEAT_ACK
                 | EventTypeFlags::GUILD_CREATE
                 | EventTypeFlags::INTERACTION_CREATE,
         )
@@ -198,8 +202,15 @@ async fn main() -> anyhow::Result<()> {
         // Determine if we're starting an interaction flow or updating an existing one
         match event {
             Event::Ready(_) => {
-                info!("Connected to Discord's server");
+                info!("Discord gateway ready");
             }
+            Event::Resumed => {
+                info!("Discord gateway resumed");
+            }
+            Event::GatewayHeartbeatAck if matches!(shard.state(), ShardState::Active) => {
+                info!("Discord gateway heartbeat acknowledged");
+            }
+            Event::GatewayHeartbeatAck => {}
             // Discord sends one of these per guild after READY, and again whenever
             // the bot joins a new guild, so this covers initial and runtime registration
             Event::GuildCreate(guild) => {
@@ -409,7 +420,7 @@ async fn main() -> anyhow::Result<()> {
                     _ => {}
                 }
             }
-            Event::GatewayClose(_) => {} // Standard timeout, no need to log to debug or anything
+            Event::GatewayClose(_) => info!("Discord gateway connection closed"),
             _ => debug!(event = ?event, "Got non-handled event"),
         }
     }
